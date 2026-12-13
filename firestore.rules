@@ -1,0 +1,311 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function member(tenantId) {
+      return request.auth != null
+        && request.auth.token.tenantId == tenantId
+        && exists(/databases/$(database)/documents/tenants/$(tenantId)/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/tenants/$(tenantId)/users/$(request.auth.uid)).data.role
+          == request.auth.token.role;
+    }
+
+    function isOwner(tenantId) {
+      return member(tenantId) && request.auth.token.role == 'owner';
+    }
+
+    function isStaff(tenantId) {
+      return member(tenantId) && request.auth.token.role in ['owner', 'kasir'];
+    }
+
+    function isCustomer(tenantId) {
+      return member(tenantId)
+        && request.auth.token.role == 'customer'
+        && get(/databases/$(database)/documents/tenants/$(tenantId)/users/$(request.auth.uid)).data.customerId is string;
+    }
+
+    function ownsCustomer(tenantId, customerId) {
+      return isCustomer(tenantId)
+        && get(/databases/$(database)/documents/tenants/$(tenantId)/users/$(request.auth.uid)).data.customerId == customerId;
+    }
+
+    function validMeasurements(data) {
+      return data is map
+        && data.keys().hasAll([
+          'dada', 'pinggang', 'pinggul', 'bahu', 'panjangLengan', 'panjangBaju'
+        ])
+        && data.keys().hasOnly([
+          'dada', 'pinggang', 'pinggul', 'bahu', 'panjangLengan', 'panjangBaju'
+        ])
+        && (data.dada == null || data.dada is number)
+        && (data.pinggang == null || data.pinggang is number)
+        && (data.pinggul == null || data.pinggul is number)
+        && (data.bahu == null || data.bahu is number)
+        && (data.panjangLengan == null || data.panjangLengan is number)
+        && (data.panjangBaju == null || data.panjangBaju is number);
+    }
+
+    function validCustomer(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'phone', 'email', 'address', 'notes', 'measurements', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'phone', 'email', 'address', 'notes', 'measurements', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() > 0
+        && data.phone is string && data.phone.size() > 0
+        && validMeasurements(data.measurements);
+    }
+
+    function validProduct(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'category', 'description', 'unitPrice', 'image', 'tint', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'category', 'description', 'unitPrice', 'image', 'tint', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() > 0
+        && data.category is string && data.description is string
+        && data.unitPrice is number && data.unitPrice >= 0
+        && data.image is string && data.tint is string && data.active is bool;
+    }
+
+    function validFabric(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'color', 'stockMeter', 'minStock', 'supplier', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'color', 'stockMeter', 'minStock', 'supplier', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() > 0
+        && data.color is string && data.supplier is string
+        && data.stockMeter is number && data.stockMeter >= 0
+        && data.minStock is number && data.minStock >= 0;
+    }
+
+    function validExpense(data) {
+      return data.keys().hasAll([
+          'id', 'date', 'category', 'description', 'amount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'date', 'category', 'description', 'amount', 'createdAt', 'updatedAt'
+        ])
+        && data.date is string && data.category is string
+        && data.description is string && data.description.size() > 0
+        && data.amount is number && data.amount > 0;
+    }
+
+    function paymentPath(tenantId, paymentId) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/payments/$(paymentId);
+    }
+
+    function orderPath(tenantId, orderId) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/orders/$(orderId);
+    }
+
+    function ownsOrder(tenantId, orderId) {
+      let path = orderPath(tenantId, orderId);
+      return isCustomer(tenantId)
+        && exists(path)
+        && ownsCustomer(tenantId, get(path).data.customerId);
+    }
+
+    function validPayment(data, paymentId) {
+      return data.keys().hasAll([
+          'id', 'orderId', 'date', 'amount', 'type', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'orderId', 'date', 'amount', 'type', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.id == paymentId
+        && data.orderId is string
+        && data.amount is int && data.amount > 0
+        && data.type in ['dp', 'pelunasan']
+        && data.date is string;
+    }
+
+    function validPaymentCreate(tenantId, paymentId) {
+      let payment = request.resource.data;
+      let path = orderPath(tenantId, payment.orderId);
+      let afterOrder = getAfter(path).data;
+      let beforePaid = exists(path) ? get(path).data.paidTotal : 0;
+      return validPayment(payment, paymentId)
+        && existsAfter(path)
+        && afterOrder.lastPaymentId == paymentId
+        && afterOrder.paidTotal == beforePaid + payment.amount
+        && afterOrder.paidTotal <= afterOrder.unitPrice * afterOrder.quantity;
+    }
+
+    function validInitialOrder(tenantId, orderId) {
+      let data = request.resource.data;
+      return (data.paidTotal == 0 && data.lastPaymentId == null)
+        || (
+          data.paidTotal is int
+          && data.paidTotal > 0
+          && data.lastPaymentId is string
+          && existsAfter(paymentPath(tenantId, data.lastPaymentId))
+          && getAfter(paymentPath(tenantId, data.lastPaymentId)).data.orderId == orderId
+          && getAfter(paymentPath(tenantId, data.lastPaymentId)).data.amount == data.paidTotal
+        );
+    }
+
+    function validOrderPaymentUpdate(tenantId, orderId) {
+      let paymentId = request.resource.data.lastPaymentId;
+      let path = paymentPath(tenantId, paymentId);
+      let changes = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.paidTotal is int
+        && request.resource.data.paidTotal is int
+        && request.resource.data.paidTotal > resource.data.paidTotal
+        && paymentId is string
+        && paymentId != resource.data.lastPaymentId
+        && !exists(path)
+        && existsAfter(path)
+        && getAfter(path).data.orderId == orderId
+        && getAfter(path).data.amount == request.resource.data.paidTotal - resource.data.paidTotal
+        && request.resource.data.paidTotal
+          <= request.resource.data.unitPrice * request.resource.data.quantity
+        && changes.hasOnly(['paidTotal', 'lastPaymentId', 'updatedAt']);
+    }
+
+    function validOrder(data, orderId) {
+      return data.keys().hasAll([
+          'id', 'code', 'customerId', 'productId', 'quantity', 'unitPrice', 'status',
+          'modelNotes', 'sizeNotes', 'dueDate', 'createdAt', 'completedAt',
+          'paidTotal', 'lastPaymentId', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'code', 'customerId', 'productId', 'quantity', 'unitPrice', 'status',
+          'modelNotes', 'sizeNotes', 'dueDate', 'createdAt', 'completedAt',
+          'paidTotal', 'lastPaymentId', 'updatedAt'
+        ])
+        && data.id == orderId
+        && data.customerId is string && data.productId is string
+        && data.quantity is int && data.quantity > 0
+        && data.unitPrice is number && data.unitPrice >= 0
+        && data.status in ['dalam_proses', 'menunggu_kain', 'selesai']
+        && data.modelNotes is string && data.modelNotes.size() <= 1000
+        && data.sizeNotes is string && data.sizeNotes.size() <= 1000
+        && data.dueDate is string
+        && data.paidTotal is int && data.paidTotal >= 0
+        && data.paidTotal <= data.unitPrice * data.quantity
+        && (data.lastPaymentId == null || data.lastPaymentId is string);
+    }
+
+    match /tenants/{tenantId} {
+      allow read: if member(tenantId);
+      allow update: if isOwner(tenantId)
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'store', 'settings', 'updatedAt']);
+      allow create, delete: if false;
+
+      match /users/{uid} {
+        allow read: if member(tenantId) && (request.auth.uid == uid || isOwner(tenantId));
+        allow update: if member(tenantId)
+          && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'updatedAt'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0;
+        allow create, delete: if false;
+      }
+
+      match /customers/{customerId} {
+        allow get: if isStaff(tenantId) || ownsCustomer(tenantId, customerId);
+        allow list, delete: if isStaff(tenantId);
+        allow create, update: if isStaff(tenantId)
+          && request.resource.data.id == customerId
+          && validCustomer(request.resource.data);
+      }
+
+      match /products/{productId} {
+        allow read: if isStaff(tenantId) || (isCustomer(tenantId) && resource.data.active == true);
+        allow delete: if isStaff(tenantId);
+        allow create, update: if isStaff(tenantId)
+          && request.resource.data.id == productId
+          && validProduct(request.resource.data);
+      }
+
+      match /orders/{orderId} {
+        allow read: if isStaff(tenantId) || ownsCustomer(tenantId, resource.data.customerId);
+        allow create: if isStaff(tenantId)
+          && validOrder(request.resource.data, orderId)
+          && validInitialOrder(tenantId, orderId);
+        allow update: if isStaff(tenantId)
+          && validOrder(request.resource.data, orderId)
+          && (
+            (
+              request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly([
+                  'customerId', 'productId', 'quantity', 'unitPrice', 'status',
+                  'modelNotes', 'sizeNotes', 'dueDate', 'completedAt', 'updatedAt'
+                ])
+              && request.resource.data.paidTotal == resource.data.paidTotal
+              && request.resource.data.lastPaymentId == resource.data.lastPaymentId
+            )
+            || validOrderPaymentUpdate(tenantId, orderId)
+          );
+        allow delete: if isStaff(tenantId)
+          && resource.data.paidTotal == 0
+          && resource.data.lastPaymentId == null;
+      }
+
+      match /payments/{paymentId} {
+        allow read: if isStaff(tenantId) || ownsOrder(tenantId, resource.data.orderId);
+        allow create: if isStaff(tenantId) && validPaymentCreate(tenantId, paymentId);
+        allow update, delete: if false;
+      }
+
+      match /expenses/{expenseId} {
+        allow read, delete: if isOwner(tenantId);
+        allow create, update: if isOwner(tenantId)
+          && request.resource.data.id == expenseId
+          && validExpense(request.resource.data);
+      }
+
+      match /fabrics/{fabricId} {
+        allow read, delete: if isStaff(tenantId);
+        allow create, update: if isStaff(tenantId)
+          && request.resource.data.id == fabricId
+          && validFabric(request.resource.data);
+      }
+
+      match /metadata/{metadataId} {
+        allow read: if isStaff(tenantId);
+        allow create, update: if metadataId == 'order-sequences'
+          && isStaff(tenantId)
+          && request.resource.data.keys().hasOnly(['seq', 'updatedAt'])
+          && request.resource.data.seq is map;
+        allow delete: if false;
+      }
+
+      match /auditLogs/{auditId} {
+        allow read: if isOwner(tenantId);
+        allow create: if isStaff(tenantId)
+          && request.resource.data.keys().hasAll(['action', 'actorUid', 'resourceId', 'createdAt'])
+          && request.resource.data.actorUid == request.auth.uid
+          && request.resource.data.action is string
+          && request.resource.data.resourceId is string
+          && request.resource.data.createdAt is timestamp
+          && request.resource.data.keys().hasOnly([
+            'action', 'actorUid', 'resourceId', 'orderId', 'amount', 'createdAt'
+          ]);
+        allow update, delete: if false;
+      }
+    }
+
+    match /users/{uid} {
+      allow read, write: if false;
+    }
+
+    match /workspaces/{workspaceId} {
+      allow read, write: if false;
+    }
+
+    match /migrations/{migrationId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
